@@ -54,10 +54,10 @@ At the end of a session, when the user states that a task is finished and succes
  
 ## 6. Language Segmentation & Spellchecking Boundary (Contributor Contract)
 To add support for a new localized script or language segmenter:
-1. **Implement `LanguageSegmenter` Trait (`src-tauri/src/segmentation/provider.rs`):**
+1. **Implement `LanguageSegmenter` Trait (`crates/language-core/src/provider.rs`):**
    - Implement `id()`, `pattern()` (regular expression matching the script range), `supports()`, `analyze()`, `suggestions()`, and `render_replacements()`.
-2. **Register in `SegmentationRegistry` (`src-tauri/src/segmentation/registry.rs`):**
-   - Add the provider instance to the registry in `SegmentationRegistry::new()`.
+2. **Register in `SegmentationRegistry` (`crates/language-core/src/registry.rs`):**
+   - Add the provider instance to the registry (`src-tauri/src/segmentation/mod.rs` and `crates/typsastra-mcp` both consume `typsastra-language-core` directly).
 3. **Zero-Config Frontend Integration:**
    - The generic frontend controllers (`spellcheck.ts` and `autocomplete.ts`) dynamically fetch provider capabilities via the `get_provider_capabilities` command.
    - Never hardcode script-specific regular expressions (e.g. Khmer RegExp) or routing rules in the frontend controllers. Let the generic controllers match against the retrieved provider patterns and route requests with `provider` ID.

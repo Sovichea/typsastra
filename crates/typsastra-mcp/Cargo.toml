@@ -1,0 +1,25 @@
+[package]
+name = "typsastra-mcp"
+version = "0.10.2"
+edition = "2021"
+description = "Headless stdio MCP server and dictionary CLI for Typsastra complex-script and multilingual authoring"
+
+[[bin]]
+name = "typsastra-mcp"
+path = "src/main.rs"
+
+[dependencies]
+typsastra-language-core = { path = "../language-core" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.52.3", features = ["rt"] }
+
+[dev-dependencies]
+tempfile = "3.10"
+
+[profile.dev]
+opt-level = 2
+
+[profile.dev.package.khmer_segmenter]
+opt-level = 3
+

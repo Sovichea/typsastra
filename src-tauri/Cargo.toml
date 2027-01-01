@@ -40,6 +40,7 @@ spellbook = "0.4.2"
 icu_segmenter = { version = "2.2", default-features = false, features = ["compiled_data"] }
 open = "5.3"
 typsastra-font-scaler = { path = "../crates/font-scaler" }
+typsastra-language-core = { path = "../crates/language-core" }
 tauri-plugin-process = "2"
 typst-syntax = "=0.15.0"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }

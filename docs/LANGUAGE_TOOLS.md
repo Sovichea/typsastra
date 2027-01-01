@@ -1,6 +1,6 @@
 # Language Tools Providers
 
-Typsastra's editor spellcheck, correction suggestions, and typing word suggestions are routed through a provider registry in `src-tauri/src/segmentation/registry.rs`.
+Typsastra's editor spellcheck, correction suggestions, and typing word suggestions are routed through a shared provider registry in `crates/language-core/src/registry.rs` (bridged to Tauri commands in `src-tauri/src/segmentation/mod.rs` and exposed headlessly in `crates/typsastra-mcp`).
 
 Language support uses the Basic, Enhanced, and Deep taxonomy defined in [Product Direction and Terminology](./PRODUCT_DIRECTION.md). Stability is reported separately as Stable or Experimental. The frontend must display only the capabilities explicitly advertised by each provider.
 

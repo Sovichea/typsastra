@@ -13,6 +13,8 @@
     "i18n:extract": "bun scripts/extract-i18n-strings.ts",
     "i18n:template": "bun scripts/extract-i18n-strings.ts --template --out src/i18n/locales/locale.template.ts",
     "conform": "bun test tests/editingPolicies.test.ts tests/khmerReference.test.ts tests/laoReference.test.ts tests/languageSupport.test.ts",
+    "mcp:build": "cargo build --release --manifest-path crates/typsastra-mcp/Cargo.toml",
+    "mcp:test": "cargo test --manifest-path crates/language-core/Cargo.toml && cargo test --manifest-path crates/typsastra-mcp/Cargo.toml",
     "benchmark:performance": "bun scripts/run-performance-benchmarks.ts",
     "benchmark:app-preview": "bun scripts/run-app-preview-benchmark.ts",
     "validate:enhanced-unicode": "bun scripts/run-enhanced-unicode-validation.ts",
