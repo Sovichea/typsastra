@@ -6276,6 +6276,7 @@ dependencies = [
  "trash",
  "ttf-parser",
  "typsastra-font-scaler",
+ "typsastra-language-core",
  "typst-syntax",
  "unicode-normalization",
  "windows-sys 0.61.2",
@@ -6288,6 +6289,27 @@ dependencies = [
 [[package]]
 name = "typsastra-font-scaler"
 version = "0.1.0"
+
+[[package]]
+name = "typsastra-language-core"
+version = "0.10.2"
+dependencies = [
+ "dunce",
+ "encoding_rs",
+ "fontdb",
+ "icu_segmenter",
+ "ignore",
+ "khmer_segmenter",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2",
+ "spellbook",
+ "tempfile",
+ "tokio",
+ "ttf-parser",
+ "unicode-normalization",
+]
 
 [[package]]
 name = "typst-syntax"

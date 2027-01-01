@@ -107,6 +107,7 @@ nav:
       - Troubleshooting: TROUBLESHOOTING.md
   - Contributors:
       - Development: DEVELOPMENT.md
+      - MCP language server: MCP_LANGUAGE_SERVER.md
       - Packaging and distribution: PACKAGING.md
       - Language contributor guide: LANGUAGE_CONTRIBUTOR_GUIDE.md
       - Script editing policies: SCRIPT_EDITING_POLICIES.md

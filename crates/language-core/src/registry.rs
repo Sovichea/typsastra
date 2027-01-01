@@ -1,30 +1,56 @@
-use super::provider::{
+use crate::provider::{
     validate_license, AnalyzeContentMode, AnalyzeRequest, AnalyzeResponse, CompletionRequest,
     CompletionResponse, EditorToken, LanguageSegmenter, ProviderCapabilities, ProviderFailure,
     SegmentToken, SuggestionRequest, SuggestionResponse, TextAnalysis,
     PROVIDER_CAPABILITY_SCHEMA_VERSION,
 };
-use crate::render_prepare::scanner::{scan_typst_content, ScanState};
+use crate::scanner::{scan_typst_content, ScanState};
 use icu_segmenter::{options::WordBreakInvariantOptions, WordSegmenter, WordSegmenterBorrowed};
 use khmer_segmenter::kdict::coeng_da_ta_variants;
 use khmer_segmenter::{
     KhmerSegmenter, SegmenterConfig, SpellcheckProfile, SpellingAccuracy, SpellingAuthority,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::RwLock;
-use tauri::Manager;
 
 const KHMER_DICTIONARY: &[u8] =
-    include_bytes!("../../resources/language-providers/khmer/khmer_dictionary.kdict");
-const EN_US_AFF: &str = include_str!("../../resources/dictionaries/hunspell/en_US/en_US.aff");
-const EN_US_DIC: &str = include_str!("../../resources/dictionaries/hunspell/en_US/en_US.dic");
+    include_bytes!("../../../src-tauri/resources/language-providers/khmer/khmer_dictionary.kdict");
+const EN_US_AFF: &str =
+    include_str!("../../../src-tauri/resources/dictionaries/hunspell/en_US/en_US.aff");
+const EN_US_DIC: &str =
+    include_str!("../../../src-tauri/resources/dictionaries/hunspell/en_US/en_US.dic");
 const LIBREOFFICE_RAW_BASE: &str =
     "https://raw.githubusercontent.com/LibreOffice/dictionaries/master";
+const CUSTOM_PROVIDER_METADATA_FILE: &str = "custom_provider.json";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomHunspellMetadata {
+    pub locale: String,
+    pub display_name: String,
+    pub language_tag: String,
+    pub pattern: String,
+    pub version: String,
+    pub license: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomHunspellInstallRequest {
+    pub locale: String,
+    pub aff_path: PathBuf,
+    pub dic_path: PathBuf,
+    pub display_name: Option<String>,
+    pub language_tag: Option<String>,
+    pub pattern: Option<String>,
+    pub version: Option<String>,
+    pub license: Option<String>,
+}
 
 #[derive(Clone, Copy)]
 struct HunspellCatalogSpec {
@@ -2278,18 +2304,23 @@ impl SegmentationRegistry {
         }
     }
 
-    #[cfg(test)]
     pub fn new() -> Result<Self, String> {
         Self::new_with_data_dir(None)
     }
 
-    #[cfg(test)]
     pub fn new_with_data_dir(data_dir: Option<&Path>) -> Result<Self, String> {
         let registry = Self::empty();
         if let Some(data_dir) = data_dir {
             registry.reload_installed(data_dir)?;
         }
         Ok(registry)
+    }
+
+    pub fn data_dir(&self) -> Result<Option<PathBuf>, String> {
+        self.data_dir
+            .read()
+            .map(|guard| guard.clone())
+            .map_err(|_| "Language provider data-directory lock is poisoned.".to_string())
     }
 
     pub fn reload_installed(&self, data_dir: &Path) -> Result<(), String> {
@@ -2354,9 +2385,6 @@ impl SegmentationRegistry {
                 let Some(locale) = provider_id.strip_prefix("hunspell:") else {
                     return Ok(None);
                 };
-                let Some(spec) = find_hunspell_spec(locale) else {
-                    return Ok(None);
-                };
                 let data_dir = self
                     .data_dir
                     .read()
@@ -2365,23 +2393,45 @@ impl SegmentationRegistry {
                     .ok_or_else(|| {
                         "Language provider data directory has not been initialized.".to_string()
                     })?;
-                let locale_dir = hunspell_install_root(&data_dir).join(spec.locale);
-                let aff_path = locale_dir.join(format!("{}.aff", spec.locale));
-                let dic_path = locale_dir.join(format!("{}.dic", spec.locale));
-                if !aff_path.exists() || !dic_path.exists() {
+                if let Some(spec) = find_hunspell_spec(locale) {
+                    let locale_dir = hunspell_install_root(&data_dir).join(spec.locale);
+                    let aff_path = locale_dir.join(format!("{}.aff", spec.locale));
+                    let dic_path = locale_dir.join(format!("{}.dic", spec.locale));
+                    if !aff_path.exists() || !dic_path.exists() {
+                        return Ok(None);
+                    }
+                    let (aff, dic) = read_hunspell_dictionary(&locale_dir)?;
+                    Arc::new(GenericHunspellProvider::new(
+                        spec.locale,
+                        spec.display_name,
+                        spec.language_tag,
+                        spec.pattern,
+                        &aff,
+                        &dic,
+                        spec.version,
+                        spec.license,
+                    )?)
+                } else if let Some(custom) = read_custom_hunspell_metadata(&data_dir, locale) {
+                    let locale_dir = hunspell_install_root(&data_dir).join(&custom.locale);
+                    let aff_path = locale_dir.join(format!("{}.aff", custom.locale));
+                    let dic_path = locale_dir.join(format!("{}.dic", custom.locale));
+                    if !aff_path.exists() || !dic_path.exists() {
+                        return Ok(None);
+                    }
+                    let (aff, dic) = read_hunspell_dictionary(&locale_dir)?;
+                    Arc::new(GenericHunspellProvider::new(
+                        &custom.locale,
+                        &custom.display_name,
+                        &custom.language_tag,
+                        &custom.pattern,
+                        &aff,
+                        &dic,
+                        &custom.version,
+                        &custom.license,
+                    )?)
+                } else {
                     return Ok(None);
                 }
-                let (aff, dic) = read_hunspell_dictionary(&locale_dir)?;
-                Arc::new(GenericHunspellProvider::new(
-                    spec.locale,
-                    spec.display_name,
-                    spec.language_tag,
-                    spec.pattern,
-                    &aff,
-                    &dic,
-                    spec.version,
-                    spec.license,
-                )?)
             }
         };
         validate_license(provider.id(), provider.license())?;
@@ -2406,11 +2456,57 @@ impl SegmentationRegistry {
                     .filter(|spec| is_hunspell_installed(&data_dir, spec.locale))
                     .map(generic_hunspell_provider_capabilities),
             );
+            for custom in list_custom_hunspell_metadata(&data_dir) {
+                capabilities.push(custom_hunspell_provider_capabilities(&custom));
+            }
         }
         for provider in &capabilities {
             validate_license(&provider.id, &provider.license)?;
         }
         Ok(capabilities)
+    }
+
+    pub fn suggestions_for(
+        &self,
+        request: &SuggestionRequest,
+    ) -> Result<SuggestionResponse, String> {
+        let provider = self.ensure_provider(&request.provider)?;
+        let suggestions = if let Some(provider) = provider {
+            if provider.supports_corrections() {
+                provider.suggestions(&request.word, request.limit.min(50))
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        Ok(SuggestionResponse { suggestions })
+    }
+
+    pub fn complete_word(
+        &self,
+        request: &CompletionRequest,
+    ) -> Result<Option<CompletionResponse>, String> {
+        let Some(provider) = self.ensure_provider(&request.provider)? else {
+            return Ok(None);
+        };
+        complete_with_provider(provider.as_ref(), request)
+    }
+
+    pub fn is_known_word(&self, provider_id: &str, word: &str) -> Result<bool, String> {
+        let Some(provider) = self.ensure_provider(provider_id)? else {
+            return Ok(false);
+        };
+        Ok(provider.is_known_word(word))
+    }
+
+    pub fn detect_provider_for_text(&self, text: &str) -> Result<Option<String>, String> {
+        for capability in self.provider_capabilities()? {
+            if capability_supports_text(&capability, text) {
+                return Ok(Some(capability.id));
+            }
+        }
+        Ok(None)
     }
 
     pub fn analyze_ranges(&self, request: AnalyzeRequest) -> Result<AnalyzeResponse, String> {
@@ -2728,21 +2824,118 @@ fn byte_to_utf16_offsets(text: &str) -> Vec<usize> {
     map
 }
 
-#[tauri::command]
-pub fn get_provider_capabilities(
-    registry: tauri::State<'_, SegmentationRegistry>,
-) -> Result<Vec<ProviderCapabilities>, String> {
-    registry.provider_capabilities()
+pub fn default_pattern_for_language_tag(language_tag: &str) -> &'static str {
+    let language = language_tag.split('-').next().unwrap_or(language_tag);
+    match language {
+        "ar" => "[\\u0600-\\u06FF\\u0750-\\u077F\\u08A0-\\u08FF][\\u0600-\\u06FF\\u0750-\\u077F\\u08A0-\\u08FF\\u064B-\\u065F'’\\-]*",
+        "bn" => "[\\u0980-\\u09FF][\\u0980-\\u09FF'’\\-]*",
+        "bo" => "[\\u0F00-\\u0FFF][\\u0F00-\\u0FFF'’\\-]*",
+        "gu" => "[\\u0A80-\\u0AFF][\\u0A80-\\u0AFF'’\\-]*",
+        "he" => "[\\u0590-\\u05FF][\\u0590-\\u05FF'’\\-]*",
+        "hi" | "mr" | "ne" => "[\\u0900-\\u097F][\\u0900-\\u097F'’\\-]*",
+        "lo" => "[\\u0E80-\\u0EFF][\\u0E80-\\u0EFF'’\\-]*",
+        "pa" => "[\\u0A00-\\u0A7F][\\u0A00-\\u0A7F'’\\-]*",
+        "si" => "[\\u0D80-\\u0DFF][\\u0D80-\\u0DFF'’\\-]*",
+        "ta" => "[\\u0B80-\\u0BFF][\\u0B80-\\u0BFF'’\\-]*",
+        "te" => "[\\u0C00-\\u0C7F][\\u0C00-\\u0C7F'’\\-]*",
+        "th" => "[\\u0E00-\\u0E7F][\\u0E00-\\u0E7F'’\\-]*",
+        "sr" if script_for_language_tag(language_tag) == "Cyrl" => {
+            "[\\p{Script=Cyrillic}][\\p{Script=Cyrillic}\\p{M}'’\\-]*"
+        }
+        _ => "[\\p{Script=Latin}][\\p{Script=Latin}\\p{M}'’\\-]*",
+    }
 }
 
-#[tauri::command]
-pub fn list_hunspell_catalog(
-    app_handle: tauri::AppHandle,
-) -> Result<Vec<HunspellCatalogEntry>, String> {
-    let data_dir = app_handle
-        .path()
-        .app_local_data_dir()
-        .map_err(|error| format!("Failed to locate app data directory: {error}"))?;
+fn custom_hunspell_provider_capabilities(custom: &CustomHunspellMetadata) -> ProviderCapabilities {
+    let has_dedicated_tokenizer = custom.language_tag.split('-').next() == Some("lo");
+    let supports_completion = generic_hunspell_supports_completion(&custom.language_tag);
+    ProviderCapabilities {
+        schema_version: PROVIDER_CAPABILITY_SCHEMA_VERSION,
+        id: format!("hunspell:{}", custom.locale),
+        pattern: custom.pattern.clone(),
+        display_name: custom.display_name.clone(),
+        language_tag: custom.language_tag.clone(),
+        scripts: vec![script_for_language_tag(&custom.language_tag).to_string()],
+        engine: if has_dedicated_tokenizer {
+            "spellbook+icu4x"
+        } else {
+            "spellbook"
+        }
+        .to_string(),
+        support_level: if supports_completion {
+            "enhanced"
+        } else {
+            "basic"
+        }
+        .to_string(),
+        stability: if has_dedicated_tokenizer {
+            "experimental"
+        } else {
+            "stable"
+        }
+        .to_string(),
+        boundary_mode: if has_dedicated_tokenizer {
+            "icu4x-dictionary"
+        } else {
+            "unicode-word"
+        }
+        .to_string(),
+        boundary_quality: if has_dedicated_tokenizer {
+            "dedicated"
+        } else {
+            "general"
+        }
+        .to_string(),
+        correction_quality: "dictionary".to_string(),
+        supports_spellcheck: true,
+        supports_corrections: true,
+        supports_completion,
+        supports_segmentation: has_dedicated_tokenizer,
+        supports_custom_dictionary: true,
+        has_editing_policy: false,
+        provider_type: if has_dedicated_tokenizer {
+            "dictionary-plus-tokenizer"
+        } else {
+            "dictionary-only"
+        }
+        .to_string(),
+        version: custom.version.clone(),
+        license: custom.license.clone(),
+    }
+}
+
+fn read_custom_hunspell_metadata(data_dir: &Path, locale: &str) -> Option<CustomHunspellMetadata> {
+    if find_hunspell_spec(locale).is_some() || locale.eq_ignore_ascii_case("en_US") {
+        return None;
+    }
+    let locale_dir = hunspell_install_root(data_dir).join(locale);
+    if !is_hunspell_installed(data_dir, locale) {
+        return None;
+    }
+    let meta_path = locale_dir.join(CUSTOM_PROVIDER_METADATA_FILE);
+    let text = std::fs::read_to_string(meta_path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn list_custom_hunspell_metadata(data_dir: &Path) -> Vec<CustomHunspellMetadata> {
+    let root = hunspell_install_root(data_dir);
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut list = Vec::new();
+    for entry in entries.flatten() {
+        let Some(locale) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if let Some(meta) = read_custom_hunspell_metadata(data_dir, &locale) {
+            list.push(meta);
+        }
+    }
+    list.sort_by(|left, right| left.locale.cmp(&right.locale));
+    list
+}
+
+pub fn list_hunspell_catalog_in_dir(data_dir: Option<&Path>) -> Vec<HunspellCatalogEntry> {
     let mut entries = vec![HunspellCatalogEntry {
         schema_version: PROVIDER_CAPABILITY_SCHEMA_VERSION,
         id: "hunspell:en_US".to_string(),
@@ -2773,9 +2966,41 @@ pub fn list_hunspell_catalog(
     entries.extend(
         HUNSPELL_CATALOG
             .iter()
-            .map(|spec| catalog_entry(Some(&data_dir), spec)),
+            .map(|spec| catalog_entry(data_dir, spec)),
     );
-    Ok(entries)
+    if let Some(dir) = data_dir {
+        for custom in list_custom_hunspell_metadata(dir) {
+            let cap = custom_hunspell_provider_capabilities(&custom);
+            entries.push(HunspellCatalogEntry {
+                schema_version: PROVIDER_CAPABILITY_SCHEMA_VERSION,
+                id: cap.id,
+                locale: custom.locale,
+                display_name: cap.display_name,
+                language_tag: cap.language_tag,
+                scripts: cap.scripts,
+                installed: true,
+                bundled: false,
+                source: "Custom headless dictionary".to_string(),
+                support_level: cap.support_level,
+                stability: cap.stability,
+                boundary_mode: cap.boundary_mode,
+                boundary_quality: cap.boundary_quality,
+                correction_quality: cap.correction_quality,
+                supports_spellcheck: cap.supports_spellcheck,
+                supports_corrections: cap.supports_corrections,
+                supports_completion: cap.supports_completion,
+                supports_segmentation: cap.supports_segmentation,
+                supports_custom_dictionary: cap.supports_custom_dictionary,
+                has_editing_policy: cap.has_editing_policy,
+                provider_type: cap.provider_type,
+                download_size: 0,
+                license: cap.license,
+                version: cap.version,
+                checksum: "".to_string(),
+            });
+        }
+    }
+    entries
 }
 
 fn verify_sha256(content: &[u8], expected_hash: &str) -> Result<(), String> {
@@ -2853,13 +3078,20 @@ fn read_hunspell_dictionary(path: &Path) -> Result<(String, String), String> {
     decode_hunspell_dictionary(&aff, &dic)
 }
 
-#[tauri::command]
-pub async fn install_hunspell_dictionary(
-    app_handle: tauri::AppHandle,
-    registry: tauri::State<'_, SegmentationRegistry>,
-    locale: String,
+fn is_safe_locale_identifier(locale: &str) -> bool {
+    !locale.is_empty()
+        && locale.len() <= 48
+        && locale
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
+}
+
+pub async fn install_hunspell_dictionary_to_dir(
+    registry: &SegmentationRegistry,
+    data_dir: &Path,
+    locale: &str,
 ) -> Result<Vec<ProviderCapabilities>, String> {
-    let spec = find_hunspell_spec(&locale)
+    let spec = find_hunspell_spec(locale)
         .ok_or_else(|| format!("{locale} is not in Typsastra's Hunspell catalog."))?;
     let aff_url = format!("{LIBREOFFICE_RAW_BASE}/{}", spec.aff_path);
     let dic_url = format!("{LIBREOFFICE_RAW_BASE}/{}", spec.dic_path);
@@ -2885,11 +3117,7 @@ pub async fn install_hunspell_dictionary(
         spec.license,
     )?;
 
-    let data_dir = app_handle
-        .path()
-        .app_local_data_dir()
-        .map_err(|error| format!("Failed to locate app data directory: {error}"))?;
-    let locale_dir = hunspell_install_root(&data_dir).join(spec.locale);
+    let locale_dir = hunspell_install_root(data_dir).join(spec.locale);
     std::fs::create_dir_all(&locale_dir)
         .map_err(|error| format!("Failed to create {}: {error}", locale_dir.display()))?;
 
@@ -2936,21 +3164,153 @@ pub async fn install_hunspell_dictionary(
         .persist(&metadata_path)
         .map_err(|error| format!("Failed to persist metadata.json: {error}"))?;
 
-    registry.reload_installed(&data_dir)?;
-    get_provider_capabilities(registry)
+    registry.reload_installed(data_dir)?;
+    registry.provider_capabilities()
 }
 
-#[tauri::command]
-pub async fn remove_hunspell_dictionary(
-    app_handle: tauri::AppHandle,
-    registry: tauri::State<'_, SegmentationRegistry>,
-    locale: String,
+pub fn install_custom_hunspell_dictionary_to_dir(
+    registry: &SegmentationRegistry,
+    data_dir: &Path,
+    request: &CustomHunspellInstallRequest,
 ) -> Result<Vec<ProviderCapabilities>, String> {
-    let data_dir = app_handle
-        .path()
-        .app_local_data_dir()
-        .map_err(|error| format!("Failed to locate app data directory: {error}"))?;
-    let locale_dir = hunspell_install_root(&data_dir).join(&locale);
+    let locale = request.locale.trim();
+    if !is_safe_locale_identifier(locale) {
+        return Err(format!(
+            "Invalid custom dictionary locale '{locale}': use ASCII letters, digits, '_', or '-'."
+        ));
+    }
+    if locale.eq_ignore_ascii_case("en_US") || find_hunspell_spec(locale).is_some() {
+        return Err(format!(
+            "Locale '{locale}' collides with a built-in/catalog Hunspell locale; choose a distinct custom locale name."
+        ));
+    }
+    let aff_bytes = std::fs::read(&request.aff_path).map_err(|error| {
+        format!(
+            "Failed to read custom .aff file '{}': {error}",
+            request.aff_path.display()
+        )
+    })?;
+    let dic_bytes = std::fs::read(&request.dic_path).map_err(|error| {
+        format!(
+            "Failed to read custom .dic file '{}': {error}",
+            request.dic_path.display()
+        )
+    })?;
+    let language_tag = request
+        .language_tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| locale.replace('_', "-"));
+    let display_name = request
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(locale)
+        .to_string();
+    let pattern = request
+        .pattern
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| default_pattern_for_language_tag(&language_tag).to_string());
+    let version = request
+        .version
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("custom-1.0")
+        .to_string();
+    let license = request
+        .license
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("LicenseRef-User-Provided")
+        .to_string();
+    validate_license(&format!("hunspell:{locale}"), &license)?;
+
+    let (aff, dic) = decode_hunspell_dictionary(&aff_bytes, &dic_bytes)?;
+    GenericHunspellProvider::new(
+        locale,
+        &display_name,
+        &language_tag,
+        &pattern,
+        &aff,
+        &dic,
+        &version,
+        &license,
+    )?;
+
+    let locale_dir = hunspell_install_root(data_dir).join(locale);
+    std::fs::create_dir_all(&locale_dir)
+        .map_err(|error| format!("Failed to create {}: {error}", locale_dir.display()))?;
+
+    let aff_dest = locale_dir.join(format!("{locale}.aff"));
+    let mut temp_aff = tempfile::NamedTempFile::new_in(&locale_dir)
+        .map_err(|error| format!("Failed to create temp aff file: {error}"))?;
+    temp_aff
+        .write_all(&aff_bytes)
+        .map_err(|error| format!("Failed to write temp aff file: {error}"))?;
+    temp_aff
+        .persist(&aff_dest)
+        .map_err(|error| format!("Failed to persist aff file: {error}"))?;
+
+    let dic_dest = locale_dir.join(format!("{locale}.dic"));
+    let mut temp_dic = tempfile::NamedTempFile::new_in(&locale_dir)
+        .map_err(|error| format!("Failed to create temp dic file: {error}"))?;
+    temp_dic
+        .write_all(&dic_bytes)
+        .map_err(|error| format!("Failed to write temp dic file: {error}"))?;
+    temp_dic
+        .persist(&dic_dest)
+        .map_err(|error| format!("Failed to persist dic file: {error}"))?;
+
+    let custom_meta = CustomHunspellMetadata {
+        locale: locale.to_string(),
+        display_name,
+        language_tag,
+        pattern,
+        version,
+        license,
+    };
+    let meta_json = serde_json::to_string_pretty(&custom_meta)
+        .map_err(|error| format!("Failed to serialize custom metadata: {error}"))?;
+    let meta_dest = locale_dir.join(CUSTOM_PROVIDER_METADATA_FILE);
+    let mut temp_meta = tempfile::NamedTempFile::new_in(&locale_dir)
+        .map_err(|error| format!("Failed to create temp metadata file: {error}"))?;
+    temp_meta
+        .write_all(meta_json.as_bytes())
+        .map_err(|error| format!("Failed to write temp metadata file: {error}"))?;
+    temp_meta
+        .persist(&meta_dest)
+        .map_err(|error| format!("Failed to persist custom_provider.json: {error}"))?;
+
+    // Force-evict any prior cached instance of this custom locale before reloading.
+    registry
+        .providers
+        .write()
+        .map_err(|_| "Language provider registry lock is poisoned.".to_string())?
+        .retain(|provider| provider.id() != format!("hunspell:{locale}"));
+    registry.reload_installed(data_dir)?;
+    registry.provider_capabilities()
+}
+
+pub fn remove_hunspell_dictionary_from_dir(
+    registry: &SegmentationRegistry,
+    data_dir: &Path,
+    locale: &str,
+) -> Result<Vec<ProviderCapabilities>, String> {
+    if !is_safe_locale_identifier(locale) {
+        return Err(format!("Invalid dictionary locale '{locale}'."));
+    }
+    if locale.eq_ignore_ascii_case("en_US") {
+        return Err("Bundled dictionary 'en_US' cannot be removed.".to_string());
+    }
+    let locale_dir = hunspell_install_root(data_dir).join(locale);
     if locale_dir.exists() {
         std::fs::remove_dir_all(&locale_dir).map_err(|error| {
             format!(
@@ -2959,58 +3319,8 @@ pub async fn remove_hunspell_dictionary(
             )
         })?;
     }
-    registry.reload_installed(&data_dir)?;
-    get_provider_capabilities(registry)
-}
-
-#[tauri::command]
-pub async fn analyze_language_ranges(
-    registry: tauri::State<'_, SegmentationRegistry>,
-    request: AnalyzeRequest,
-) -> Result<AnalyzeResponse, String> {
-    let registry = registry.inner().clone();
-    tokio::task::spawn_blocking(move || registry.analyze_ranges(request))
-        .await
-        .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-pub async fn language_suggestions(
-    registry: tauri::State<'_, SegmentationRegistry>,
-    request: SuggestionRequest,
-) -> Result<SuggestionResponse, String> {
-    let registry = registry.inner().clone();
-    tokio::task::spawn_blocking(move || {
-        let provider = registry.ensure_provider(&request.provider)?;
-        let suggestions = if let Some(provider) = provider {
-            if provider.supports_corrections() {
-                provider.suggestions(&request.word, request.limit.min(50))
-            } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
-        };
-        Ok(SuggestionResponse { suggestions })
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-pub async fn complete_language_word(
-    registry: tauri::State<'_, SegmentationRegistry>,
-    request: CompletionRequest,
-) -> Result<Option<CompletionResponse>, String> {
-    let registry = registry.inner().clone();
-    tokio::task::spawn_blocking(move || -> Result<Option<CompletionResponse>, String> {
-        let Some(provider) = registry.ensure_provider(&request.provider)? else {
-            return Ok(None);
-        };
-        complete_with_provider(provider.as_ref(), &request)
-    })
-    .await
-    .map_err(|error| error.to_string())?
+    registry.reload_installed(data_dir)?;
+    registry.provider_capabilities()
 }
 
 fn complete_with_provider(
@@ -3106,7 +3416,7 @@ fn complete_with_provider(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::segmentation::provider::AnalyzeChunk;
+    use crate::provider::AnalyzeChunk;
 
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -3943,7 +4253,7 @@ mod tests {
 
     #[test]
     fn merges_tokens_from_multiple_providers() {
-        use crate::segmentation::provider::AnalyzeRequest;
+        use crate::provider::AnalyzeRequest;
 
         let registry = SegmentationRegistry {
             providers: Arc::new(RwLock::new(vec![
@@ -3956,13 +4266,13 @@ mod tests {
         let response = registry
             .analyze_ranges(AnalyzeRequest {
                 chunks: vec![
-                    crate::segmentation::provider::AnalyzeChunk {
+                    crate::provider::AnalyzeChunk {
                         text: "សាលារៀន hello invalidword".to_string(),
                         start_utf16: 0,
                         provider: Some("mock-provider".to_string()),
                         content_mode: AnalyzeContentMode::TypstSource,
                     },
-                    crate::segmentation::provider::AnalyzeChunk {
+                    crate::provider::AnalyzeChunk {
                         text: "សាលារៀន hello invalidword".to_string(),
                         start_utf16: 0,
                         provider: Some("khmer-segmenter".to_string()),
@@ -4013,7 +4323,7 @@ mod tests {
         let text = "😀 សាលារៀន hello κόσμος";
         let response = registry
             .analyze_ranges(AnalyzeRequest {
-                chunks: vec![crate::segmentation::provider::AnalyzeChunk {
+                chunks: vec![crate::provider::AnalyzeChunk {
                     text: text.to_string(),
                     start_utf16: 7,
                     provider: None,
@@ -4243,7 +4553,7 @@ mod tests {
             .any(|provider| provider.id == "hunspell:en_US"));
         let response = registry
             .analyze_ranges(AnalyzeRequest {
-                chunks: vec![crate::segmentation::provider::AnalyzeChunk {
+                chunks: vec![crate::provider::AnalyzeChunk {
                     text: "hello wrld".to_string(),
                     start_utf16: 0,
                     provider: None,
@@ -4295,7 +4605,7 @@ mod tests {
 
         registry
             .analyze_ranges(AnalyzeRequest {
-                chunks: vec![crate::segmentation::provider::AnalyzeChunk {
+                chunks: vec![crate::provider::AnalyzeChunk {
                     text: "hello wrld".to_string(),
                     start_utf16: 0,
                     provider: Some("hunspell:en_GB".to_string()),
@@ -4346,7 +4656,7 @@ mod tests {
         let registry = SegmentationRegistry::new().expect("registry");
         let response = registry
             .analyze_ranges(AnalyzeRequest {
-                chunks: vec![crate::segmentation::provider::AnalyzeChunk {
+                chunks: vec![crate::provider::AnalyzeChunk {
                     text: "wrld".to_string(),
                     start_utf16: 9,
                     provider: Some("hunspell:en_US".to_string()),
@@ -4366,7 +4676,7 @@ mod tests {
 
         let error = registry
             .analyze_ranges(AnalyzeRequest {
-                chunks: vec![crate::segmentation::provider::AnalyzeChunk {
+                chunks: vec![crate::provider::AnalyzeChunk {
                     text: "wrld".to_string(),
                     start_utf16: 0,
                     provider: Some("removed-provider".to_string()),
@@ -4511,7 +4821,7 @@ This paragraph has a recieve typo.
 "#;
         let response = registry
             .analyze_ranges(AnalyzeRequest {
-                chunks: vec![crate::segmentation::provider::AnalyzeChunk {
+                chunks: vec![crate::provider::AnalyzeChunk {
                     text: source.to_string(),
                     start_utf16: 0,
                     provider: None,

@@ -60,3 +60,10 @@ jobs:
         run: cargo check --lib
       - name: Run native library tests
         run: cargo test --lib
+      - name: Run shared language-core and MCP server tests
+        working-directory: .
+        run: |
+          cargo fmt --manifest-path crates/language-core/Cargo.toml --check
+          cargo fmt --manifest-path crates/typsastra-mcp/Cargo.toml --check
+          cargo test --manifest-path crates/language-core/Cargo.toml
+          cargo test --manifest-path crates/typsastra-mcp/Cargo.toml
